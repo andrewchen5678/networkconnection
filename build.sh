@@ -16,6 +16,9 @@ cat > "$app/Contents/Info.plist" <<'EOF'
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
+    <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>StreamCheck connects to the LAN stream set in its Settings to check your local network.</string>
 </dict>
 </plist>
 EOF
