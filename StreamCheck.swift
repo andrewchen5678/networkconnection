@@ -94,7 +94,9 @@ struct Event: Codable, Identifiable {
         case interrupted            // an outage: the server can't be reached, or the data stopped
         case badResponse            // a URL issue: the server answered, but not with a stream
         case stopped                // turned off in Settings, so earlier problems are not carried on
+        case urlChanged             // in Settings, while monitored; earlier problems are not carried on
         case exited, exitMissing    // the app, recorded for each monitored stream
+        case slept, woke            // the Mac, recorded for each monitored stream
     }
 
     var id = UUID()
@@ -104,7 +106,8 @@ struct Event: Codable, Identifiable {
     var errorCode: Int?     // interrupted and badResponse: URLError code, HTTP status, or 0 if the stream ended
     var outage: Int?        // length in seconds of the outage this event ended
 
-    var isAppEvent: Bool { kind == .exited || kind == .exitMissing }
+    // The app or the Mac, rather than the stream, so an earlier problem still stands.
+    var isSystemEvent: Bool { [.exited, .exitMissing, .slept, .woke].contains(kind) }
 
     func label(for setup: Setup) -> String {
         switch kind {
@@ -114,8 +117,11 @@ struct Event: Codable, Identifiable {
             case .badResponse:
                 "URL issue: \(reason(for: setup))" + (outage.map { " (outage ended after \($0)s)" } ?? "")
             case .stopped: "Monitoring turned off"
+            case .urlChanged: "URL changed"
             case .exited: "App exited"
             case .exitMissing: "No exit entry found for the last run"
+            case .slept: "Mac went to sleep, monitoring paused"
+            case .woke: "Mac woke up"
         }
     }
 
@@ -146,7 +152,7 @@ struct Event: Codable, Identifiable {
             case .connected, .restored: .green
             case .interrupted: .red
             case .badResponse, .exitMissing: .orange
-            case .stopped, .exited: .secondary
+            case .stopped, .urlChanged, .exited, .slept, .woke: .secondary
         }
     }
 }
@@ -331,6 +337,7 @@ final class Monitor: ObservableObject {
     @Published private(set) var streams: [Setup: Stream] = [:]
 
     private var sleeps = 0
+    private var isAsleep = false
     private var activity: NSObjectProtocol?
     private var signals: [DispatchSourceSignal] = []
 
@@ -349,14 +356,14 @@ final class Monitor: ObservableObject {
             stream.events = loadHistory(setup)
             // If the last run ended with a problem on the same URL, carry on with it. An outage's length
             // then includes time the app was closed, since when the stream returned is unknown.
-            if stream.isMonitored, let last = stream.events.first(where: { !$0.isAppEvent }), last.url == url {
+            if stream.isMonitored, let last = stream.events.first(where: { !$0.isSystemEvent }), last.url == url {
                 if last.kind == .interrupted { stream.status = .outage(since: last.time) }
                 if last.kind == .badResponse { stream.status = .urlIssue }
             }
             streams[setup] = stream
             // The last run crashed, was force quit, or couldn't save its exit.
             if let last = stream.events.first, last.kind != .exited, last.kind != .stopped {
-                recordAppEvent(.exitMissing, setup)
+                recordSystemEvent(.exitMissing, setup)
             }
         }
         // Keep App Nap from delaying detection while no window is visible.
@@ -364,7 +371,7 @@ final class Monitor: ObservableObject {
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Monitoring streams")
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { [weak self] _ in Setup.allCases.forEach { self?.recordAppEvent(.exited, $0) } }
+        ) { [weak self] _ in Setup.allCases.forEach { self?.recordSystemEvent(.exited, $0) } }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
@@ -388,11 +395,15 @@ final class Monitor: ObservableObject {
         setup.savedURL = url
         setup.savedEnabled = isEnabled
         stop(setup)
-        if streams[setup]!.isMonitored, !isEnabled {
+        let wasMonitored = streams[setup]!.isMonitored
+        if wasMonitored, !isEnabled {
             record(Event(time: Date(), kind: .stopped, url: streams[setup]!.url), setup)
         }
         streams[setup]!.url = url
         streams[setup]!.isEnabled = isEnabled
+        if wasMonitored, isEnabled {
+            record(Event(time: Date(), kind: .urlChanged, url: url), setup)
+        }
         restart(setup)
     }
 
@@ -402,17 +413,22 @@ final class Monitor: ObservableObject {
         probe(setup)
     }
 
-    // Sleep drops the connections, which is not an outage.
+    // Sleep drops the connections, which is not an outage. It is recorded, so the history explains the
+    // gap and the new connection after it.
     private func willSleep() {
         sleeps += 1
         for setup in Setup.allCases {
             stop(setup)
+            if !isAsleep { recordSystemEvent(.slept, setup) }
             if case .connected = streams[setup]!.status { streams[setup]!.status = .connecting }
         }
+        isAsleep = true
     }
 
     // Gives the network time to come back.
     private func didWake() {
+        if isAsleep { Setup.allCases.forEach { recordSystemEvent(.woke, $0) } }
+        isAsleep = false
         let sleep = sleeps
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
             guard sleep == self.sleeps else { return }
@@ -473,7 +489,7 @@ final class Monitor: ObservableObject {
         return Int(now.timeIntervalSince(since).rounded())
     }
 
-    private func recordAppEvent(_ kind: Event.Kind, _ setup: Setup) {
+    private func recordSystemEvent(_ kind: Event.Kind, _ setup: Setup) {
         guard streams[setup]!.isMonitored else { return }
         record(Event(time: Date(), kind: kind, url: streams[setup]!.url), setup)
     }
