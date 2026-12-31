@@ -129,16 +129,13 @@ fn send_error(stream: &mut TcpStream, status: &str) -> io::Result<()> {
 }
 
 /// Returns only once the client is gone, or on an error reply.
-fn serve(stream: &mut TcpStream, place: Option<&Place>) -> io::Result<()> {
+fn serve(stream: &mut TcpStream) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.set_nodelay(true)?;
     let reply = route(&read_request(stream)?);
     if let Reply::Error(status) = reply {
         return send_error(stream, status);
-    }
-    if place.is_none() {
-        return send_error(stream, "503 Service Unavailable");
     }
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nCache-Control: no-store\r\n\
@@ -193,10 +190,16 @@ fn main() -> ExitCode {
             thread::sleep(CHUNK); // out of file descriptors, for example
             continue;
         };
-        let place = Place::take();
+        // Refused here, so that extra connections never get a thread. Their request is left unread, so
+        // some see the connection drop instead of the 503.
+        let Some(place) = Place::take() else {
+            let _ = send_error(&mut stream, "503 Service Unavailable");
+            continue;
+        };
         // If no thread can start, the closure is dropped, which closes the connection.
         let _ = thread::Builder::new().spawn(move || {
-            let _ = serve(&mut stream, place.as_ref());
+            let _place = place;
+            let _ = serve(&mut stream);
         });
     }
     ExitCode::SUCCESS
