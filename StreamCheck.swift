@@ -323,7 +323,7 @@ final class Monitor: ObservableObject {
         var attempt = 0    // callbacks and retries from earlier attempts are ignored
         var events: [Event] = []     // newest first, including earlier runs
         var unsaved: [Event] = []    // oldest first; retried with the next event
-        var saveFailed = false
+        var historyError: String?
 
         var isMonitored: Bool { isEnabled && !url.isEmpty }
     }
@@ -393,6 +393,11 @@ final class Monitor: ObservableObject {
         }
         streams[setup]!.url = url
         streams[setup]!.isEnabled = isEnabled
+        restart(setup)
+    }
+
+    // Starts over with a new connection, without carrying on an earlier problem.
+    private func restart(_ setup: Setup) {
         streams[setup]!.status = streams[setup]!.isMonitored ? .connecting : .off
         probe(setup)
     }
@@ -479,10 +484,23 @@ final class Monitor: ObservableObject {
         streams[setup]!.unsaved.append(event)
         do {
             try saveHistory(setup)
-            streams[setup]!.saveFailed = false
+            streams[setup]!.historyError = nil
         } catch {
-            streams[setup]!.saveFailed = true
+            streams[setup]!.historyError = "Can't save history"
         }
+    }
+
+    // Also restarts monitoring, so the new history begins with the stream's current state.
+    func clearHistory(_ setup: Setup) {
+        // Unlike FileManager, unlink never deletes a folder. A missing file means nothing was ever saved.
+        guard unlink(setup.historyURL.path) == 0 || errno == ENOENT else {
+            streams[setup]!.historyError = "Can't clear history"
+            return
+        }
+        streams[setup]!.events = []
+        streams[setup]!.unsaved = []
+        streams[setup]!.historyError = nil
+        restart(setup)
     }
 
     private func saveHistory(_ setup: Setup) throws {
@@ -516,9 +534,16 @@ final class Monitor: ObservableObject {
     }
 }
 
+// A class because @State needs a compiler plugin that the Command Line Tools lack.
+final class ClearPrompt: ObservableObject {
+    @Published var isShown = false
+}
+
 struct StreamView: View {
     let setup: Setup
     let stream: Monitor.Stream
+    let clearHistory: () -> Void
+    @StateObject private var clearPrompt = ClearPrompt()
 
     private var status: String {
         guard case .outage(let since) = stream.status else { return stream.status.label }
@@ -535,11 +560,16 @@ struct StreamView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
                 .help(stream.url)
-            HStack(spacing: 6) {
-                Circle().fill(stream.status.color).frame(width: 9, height: 9)
-                Text(status).monospacedDigit()
+            HStack {
+                HStack(spacing: 6) {
+                    Circle().fill(stream.status.color).frame(width: 9, height: 9)
+                    Text(status).monospacedDigit()
+                }
+                .accessibilityElement(children: .combine)
+                Spacer()
+                Button("Clear History…") { clearPrompt.isShown = true }
+                    .disabled(stream.events.isEmpty)
             }
-            .accessibilityElement(children: .combine)
             Table(stream.events) {
                 TableColumn("Time") { event in
                     Text(event.time, format: .dateTime.month().day().hour().minute().second())
@@ -550,11 +580,17 @@ struct StreamView: View {
                     Text(event.label(for: setup)).foregroundStyle(event.color).help(event.url)
                 }
             }
-            if stream.saveFailed {
-                Text("Can't save history").foregroundStyle(.red)
+            if let error = stream.historyError {
+                Text(error).foregroundStyle(.red)
             }
         }
         .padding()
+        .confirmationDialog("Clear the \(setup.title) history?", isPresented: $clearPrompt.isShown) {
+            Button("Clear History", role: .destructive, action: clearHistory)
+        } message: {
+            Text("This deletes every event in this tab\(stream.isMonitored ? " and restarts monitoring" : ""). "
+                + "You can't undo this.")
+        }
     }
 }
 
@@ -582,7 +618,9 @@ struct EventsView: View {
     var body: some View {
         TabView {
             ForEach(Setup.allCases, id: \.self) { setup in
-                StreamView(setup: setup, stream: monitor.streams[setup]!)
+                StreamView(
+                    setup: setup, stream: monitor.streams[setup]!,
+                    clearHistory: { monitor.clearHistory(setup) })
                     .tabItem { Text(setup.title) }
             }
         }
