@@ -14,6 +14,7 @@ struct Event: Codable, Identifiable {
     var id = UUID()
     let time: Date
     let kind: Kind
+    var url = streamURL
     var curlCode: Int32?    // interrupted only
     var outage: Int?        // restored only, in seconds
 
@@ -47,9 +48,9 @@ final class Monitor: ObservableObject {
 
     init() {
         loadHistory()
-        // If the last run ended mid-outage, carry on with that outage. Its length then
+        // If the last run ended mid-outage on the same URL, carry on with that outage. Its length then
         // includes time the app was closed, since when the stream returned is unknown.
-        if let last = events.first, last.kind == .interrupted {
+        if let last = events.first, last.kind == .interrupted, last.url == streamURL {
             lost = last.time
             interrupted = true
         }
@@ -146,6 +147,8 @@ final class Monitor: ObservableObject {
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 
         let newline = Data("\n".utf8)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes    // keeps URLs readable
 
         // A write cut short leaves a partial last line; end it so it can't damage the next one.
         let end = try file.seekToEnd()
@@ -154,7 +157,7 @@ final class Monitor: ObservableObject {
             if try file.read(upToCount: 1) != newline { try file.write(contentsOf: newline) }
         }
         while let event = unsaved.first {
-            try file.write(contentsOf: JSONEncoder().encode(event) + newline)
+            try file.write(contentsOf: encoder.encode(event) + newline)
             unsaved.removeFirst()
         }
     }
