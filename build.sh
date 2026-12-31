@@ -27,4 +27,5 @@ EOF
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos15.0" \
     StreamCheck.swift -o "$app/Contents/MacOS/StreamCheck"
 codesign --force --sign - "$app"
+touch "$app"    # a new date, so macOS drops the icon it cached for the last build
 echo "Built $PWD/$app"
