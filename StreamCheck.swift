@@ -1,6 +1,6 @@
 import SwiftUI
 
-// Menu bar version of ~/streamcheck.sh, using the same curl flags to detect interruptions.
+// Menu bar app that keeps a stream open with curl and logs when it is interrupted.
 // Overrides: open StreamCheck.app --args -url https://... -history /path/to/file.jsonl
 let streamURL = UserDefaults.standard.string(forKey: "url")
     ?? "https://live.amperwave.net/manifest/audacy-knxamaac-imc"
@@ -9,7 +9,10 @@ let historyURL = UserDefaults.standard.string(forKey: "history").map { URL(fileU
     ?? URL.applicationSupportDirectory.appending(path: "StreamCheck/history.jsonl")
 
 struct Event: Codable, Identifiable {
-    enum Kind: String, Codable { case connected, interrupted, restored }
+    enum Kind: String, Codable {
+        case connected, interrupted, restored    // the stream
+        case exited, exitMissing                 // the app
+    }
 
     var id = UUID()
     let time: Date
@@ -22,6 +25,8 @@ struct Event: Codable, Identifiable {
         switch kind {
             case .connected: "Connected"
             case .restored: "Restored after \(outage ?? 0)s"
+            case .exited: "App exited"
+            case .exitMissing: "No exit entry found for the last run"
             case .interrupted:
                 switch curlCode {
                     case 28: "Timeout"
@@ -31,6 +36,15 @@ struct Event: Codable, Identifiable {
                     case 22: "Error: HTTP error"
                     default: "Error: transfer failed"
                 }
+        }
+    }
+
+    var color: Color {
+        switch kind {
+            case .connected, .restored: .green
+            case .interrupted: .red
+            case .exited: .secondary
+            case .exitMissing: .orange
         }
     }
 }
@@ -45,14 +59,20 @@ final class Monitor: ObservableObject {
     private var curl: Process?
     private var stopping = false
     private var activity: NSObjectProtocol?
+    private var signals: [DispatchSourceSignal] = []
 
     init() {
         loadHistory()
         // If the last run ended mid-outage on the same URL, carry on with that outage. Its length then
         // includes time the app was closed, since when the stream returned is unknown.
-        if let last = events.first, last.kind == .interrupted, last.url == streamURL {
+        if let last = events.first(where: { $0.kind != .exited && $0.kind != .exitMissing }),
+           last.kind == .interrupted, last.url == streamURL {
             lost = last.time
             interrupted = true
+        }
+        // The last run crashed, was force quit, or couldn't save its exit.
+        if let last = events.first, last.kind != .exited {
+            record(Event(time: Date(), kind: .exitMissing))
         }
         // Keep App Nap from delaying detection while no window is visible.
         activity = ProcessInfo.processInfo.beginActivity(
@@ -60,12 +80,22 @@ final class Monitor: ObservableObject {
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.stop() }
+        // Quit normally when killed, so the exit is recorded. The empty handler stops the
+        // default action; unlike SIG_IGN, curl doesn't inherit it.
+        signals = [SIGTERM, SIGINT, SIGHUP].map { number in
+            signal(number) { _ in }
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { NSApplication.shared.terminate(nil) }
+            source.resume()
+            return source
+        }
         Thread.detachNewThread { [weak self] in self?.loop() }
     }
 
     private func stop() {
         stopping = true
         curl?.terminate()
+        record(Event(time: Date(), kind: .exited))
     }
 
     // Runs on its own thread; state changes are sent to the main queue in order.
@@ -182,7 +212,7 @@ struct EventsView: View {
             }
             .width(150)
             TableColumn("Event") { event in
-                Text(event.label).foregroundStyle(event.kind == .interrupted ? .red : .green)
+                Text(event.label).foregroundStyle(event.color)
             }
         }
         .overlay {
