@@ -30,7 +30,7 @@ jobs:
           # <path>#<version>, or <path>#<name>@<version>.
           VERSION=$(cargo pkgid)
           VERSION="${VERSION##*[#@]}"
-          TAG="tone-server-v${VERSION}"
+          TAG="v${VERSION}"
           echo "Release tag: ${TAG}"
 
           if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then

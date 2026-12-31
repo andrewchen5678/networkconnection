@@ -1,6 +1,6 @@
 [package]
 name = "tone-server"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "Endless 200 Hz tone over HTTP, for checking a LAN connection"
 publish = false
