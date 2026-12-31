@@ -1,4 +1,4 @@
-//! Serves an endless 200 Hz tone as WAV over HTTP, at a constant 96,000 bytes per second.
+//! Serves an endless 200 Hz tone as WAV over HTTP: 5 seconds at once, then 96,000 bytes per second.
 //! Run with --help for usage.
 
 use std::io::{self, Read, Write};
@@ -14,6 +14,8 @@ const SAMPLE_RATE: u32 = 48_000;
 const AMPLITUDE: f64 = 0.25;
 const CHUNK: Duration = Duration::from_millis(100);
 const CHUNK_SAMPLES: u32 = SAMPLE_RATE / 10;
+/// Sent at once, since players such as ffplay start only after reading about 4 seconds of audio.
+const HEAD_START_CHUNKS: u32 = 50;
 const MAX_CLIENTS: usize = 64;
 const MAX_REQUEST: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -148,6 +150,9 @@ fn serve(stream: &mut TcpStream) -> io::Result<()> {
     }
     stream.write_all(&wav_header())?;
     let chunk = tone_chunk();
+    for _ in 0..HEAD_START_CHUNKS {
+        stream.write_all(&chunk)?;
+    }
     // Each chunk is due at a fixed time after the first, so delays don't add up.
     let mut due = Instant::now();
     loop {
