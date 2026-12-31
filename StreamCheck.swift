@@ -393,6 +393,11 @@ final class Monitor: ObservableObject {
         }
         streams[setup]!.url = url
         streams[setup]!.isEnabled = isEnabled
+        restart(setup)
+    }
+
+    // Starts over with a new connection, without carrying on an earlier problem.
+    private func restart(_ setup: Setup) {
         streams[setup]!.status = streams[setup]!.isMonitored ? .connecting : .off
         probe(setup)
     }
@@ -485,7 +490,7 @@ final class Monitor: ObservableObject {
         }
     }
 
-    // Monitoring carries on, so an outage in progress still ends with its full length.
+    // Also restarts monitoring, so the new history begins with the stream's current state.
     func clearHistory(_ setup: Setup) {
         do {
             try FileManager.default.removeItem(at: setup.historyURL)
@@ -498,6 +503,7 @@ final class Monitor: ObservableObject {
         streams[setup]!.events = []
         streams[setup]!.unsaved = []
         streams[setup]!.historyError = nil
+        restart(setup)
     }
 
     private func saveHistory(_ setup: Setup) throws {
@@ -585,7 +591,8 @@ struct StreamView: View {
         .confirmationDialog("Clear the \(setup.title) history?", isPresented: $clearPrompt.isShown) {
             Button("Clear History", role: .destructive, action: clearHistory)
         } message: {
-            Text("This deletes every event in this tab. You can't undo this.")
+            Text("This deletes every event in this tab\(stream.isMonitored ? " and restarts monitoring" : ""). "
+                + "You can't undo this.")
         }
     }
 }
