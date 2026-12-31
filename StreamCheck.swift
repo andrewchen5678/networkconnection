@@ -93,6 +93,7 @@ struct Event: Codable, Identifiable {
         case connected, restored
         case interrupted            // an outage: the server can't be reached, or the data stopped
         case badResponse            // a URL issue: the server answered, but not with a stream
+        case stopped                // turned off in Settings, so earlier problems are not carried on
         case exited, exitMissing    // the app, recorded for each monitored stream
     }
 
@@ -112,6 +113,7 @@ struct Event: Codable, Identifiable {
             case .interrupted: "Outage: \(reason(for: setup))"
             case .badResponse:
                 "URL issue: \(reason(for: setup))" + (outage.map { " (outage ended after \($0)s)" } ?? "")
+            case .stopped: "Monitoring turned off"
             case .exited: "App exited"
             case .exitMissing: "No exit entry found for the last run"
         }
@@ -143,7 +145,7 @@ struct Event: Codable, Identifiable {
             case .connected, .restored: .green
             case .interrupted: .red
             case .badResponse, .exitMissing: .orange
-            case .exited: .secondary
+            case .stopped, .exited: .secondary
         }
     }
 }
@@ -253,8 +255,9 @@ final class Probe: NSObject, URLSessionDataDelegate {
         timer.schedule(deadline: .now() + 1, repeating: 1)    // so the first speed sample is a full second
         if let status = (response as? HTTPURLResponse)?.statusCode, status >= 300 {
             fail(status)
-        } else if response.mimeType?.lowercased().hasPrefix("text/") == true {
-            fail(URLError.cannotDecodeContentData.rawValue)    // a web page, such as a router's login
+        } else if let type = response.mimeType?.lowercased(),
+                  ["text/", "image/", "html", "json", "xml", "mpegurl"].contains(where: type.contains) {
+            fail(URLError.cannotDecodeContentData.rawValue)    // a web page, API reply or playlist
         }
         completionHandler(failure == nil ? .allow : .cancel)
     }
@@ -347,7 +350,9 @@ final class Monitor: ObservableObject {
             }
             streams[setup] = stream
             // The last run crashed, was force quit, or couldn't save its exit.
-            if let last = stream.events.first, last.kind != .exited { recordAppEvent(.exitMissing, setup) }
+            if let last = stream.events.first, last.kind != .exited, last.kind != .stopped {
+                recordAppEvent(.exitMissing, setup)
+            }
         }
         // Keep App Nap from delaying detection while no window is visible.
         activity = ProcessInfo.processInfo.beginActivity(
@@ -378,6 +383,9 @@ final class Monitor: ObservableObject {
         setup.savedURL = url
         setup.savedEnabled = isEnabled
         stop(setup)
+        if streams[setup]!.isMonitored, !isEnabled {
+            record(Event(time: Date(), kind: .stopped, url: streams[setup]!.url), setup)
+        }
         streams[setup]!.url = url
         streams[setup]!.isEnabled = isEnabled
         streams[setup]!.status = streams[setup]!.isMonitored ? .connecting : .off
