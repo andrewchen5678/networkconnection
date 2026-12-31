@@ -1,3 +1,9 @@
 .DS_Store
 StreamCheck.app/
 tone-server/target/
+
+# Local only: secrets, scratch files and private notes
+.env
+tmp/
+CLAUDE.local.md
+**/.claude/*.local.*
