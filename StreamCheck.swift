@@ -1,11 +1,10 @@
 import SwiftUI
 
 // Menu bar app that keeps a public and a LAN stream open and logs when either has a problem.
-// Overrides: open StreamCheck.app --args -publicURL https://... -lanURL http://... -history /path/to/file.jsonl
+// Overrides: open StreamCheck.app --args -publicURL https://... -lanEnabled NO -history /path/to/folder
 
-// One event per line, oldest first.
-let historyURL = UserDefaults.standard.string(forKey: "history").map { URL(fileURLWithPath: $0) }
-    ?? URL.applicationSupportDirectory.appending(path: "StreamCheck/history.jsonl")
+let historyFolder = UserDefaults.standard.string(forKey: "history").map { URL(fileURLWithPath: $0) }
+    ?? URL.applicationSupportDirectory.appending(path: "StreamCheck")
 
 // Lets only one copy run, wherever it was launched from. The system drops the lock when the app ends,
 // even if it crashes.
@@ -25,7 +24,7 @@ enum SingleInstance {
     }
 }
 
-enum Setup: String, Codable, CaseIterable {
+enum Setup: String, CaseIterable {
     case publicStream = "public"
     case lan
 
@@ -36,10 +35,41 @@ enum Setup: String, Codable, CaseIterable {
         }
     }
 
-    // Empty if the stream isn't monitored.
+    // One event per line, oldest first.
+    var historyURL: URL { historyFolder.appending(path: rawValue + ".jsonl") }
+
     var savedURL: String {
         get { UserDefaults.standard.string(forKey: rawValue + "URL") ?? defaultURL }
         nonmutating set { UserDefaults.standard.set(newValue, forKey: rawValue + "URL") }
+    }
+
+    // Until it is first set, a stream with a URL is on.
+    var savedEnabled: Bool {
+        get {
+            let key = rawValue + "Enabled"
+            return UserDefaults.standard.object(forKey: key) == nil
+                ? !savedURL.isEmpty : UserDefaults.standard.bool(forKey: key)
+        }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: rawValue + "Enabled") }
+    }
+
+    // Nil if this stream can't use the URL. The LAN stream takes only a private IP over plain HTTP, so it
+    // never depends on DNS, certificates or the internet.
+    func parse(_ text: String) -> URL? {
+        guard let url = URL(string: text, encodingInvalidCharacters: false),
+              let scheme = url.scheme?.lowercased(), let host = url.host(), !host.isEmpty
+        else { return nil }
+        switch self {
+            case .publicStream: return ["http", "https"].contains(scheme) ? url : nil
+            case .lan: return scheme == "http" && isPrivateIP(host) ? url : nil
+        }
+    }
+
+    var urlHint: String {
+        switch self {
+            case .publicStream: "Enter a full http:// or https:// URL."
+            case .lan: "Enter a private IP, such as http://192.168.1.20:8200/."
+        }
     }
 
     private var defaultURL: String {
@@ -50,12 +80,12 @@ enum Setup: String, Codable, CaseIterable {
     }
 }
 
-func parseStreamURL(_ text: String) -> URL? {
-    guard let url = URL(string: text, encodingInvalidCharacters: false),
-          let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-          let host = url.host(), !host.isEmpty
-    else { return nil }
-    return url
+// 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, written in full.
+func isPrivateIP(_ host: String) -> Bool {
+    var address = in_addr()
+    guard inet_pton(AF_INET, host, &address) == 1 else { return false }
+    let ip = UInt32(bigEndian: address.s_addr)
+    return ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8
 }
 
 struct Event: Codable, Identifiable {
@@ -63,33 +93,34 @@ struct Event: Codable, Identifiable {
         case connected, restored
         case interrupted            // an outage: the server can't be reached, or the data stopped
         case badResponse            // a URL issue: the server answered, but not with a stream
-        case exited, exitMissing    // the app
+        case exited, exitMissing    // the app, recorded for each monitored stream
     }
 
     var id = UUID()
     let time: Date
     let kind: Kind
-    var setup: Setup?       // this and the URL are missing for the app's own events
-    var url: String?
+    let url: String
     var errorCode: Int?     // interrupted and badResponse: URLError code, HTTP status, or 0 if the stream ended
     var outage: Int?        // length in seconds of the outage this event ended
 
-    var label: String {
+    var isAppEvent: Bool { kind == .exited || kind == .exitMissing }
+
+    func label(for setup: Setup) -> String {
         switch kind {
             case .connected: "Connected"
             case .restored: "Restored after \(outage ?? 0)s"
-            case .interrupted: "Outage: \(reason)"
+            case .interrupted: "Outage: \(reason(for: setup))"
             case .badResponse:
-                "URL issue: \(reason)" + (outage.map { " (outage ended after \($0)s)" } ?? "")
+                "URL issue: \(reason(for: setup))" + (outage.map { " (outage ended after \($0)s)" } ?? "")
             case .exited: "App exited"
             case .exitMissing: "No exit entry found for the last run"
         }
     }
 
-    private var reason: String {
+    private func reason(for setup: Setup) -> String {
         switch errorCode {
             case 0: kind == .interrupted ? "server ended the stream" : "ended without a stream"
-            case let status? where status >= 400: "HTTP \(status)"
+            case let status? where status >= 300: "HTTP \(status)"
             case URLError.timedOut.rawValue: "timed out"
             case URLError.notConnectedToInternet.rawValue:
                 // macOS reports a denied Local Network permission this way too.
@@ -117,7 +148,7 @@ struct Event: Codable, Identifiable {
     }
 }
 
-// One attempt at a stream. Plain HTTP is allowed, since LAN servers rarely have certificates.
+// One attempt at a stream. The LAN stream is reached directly: no redirects and no proxy.
 final class Probe: NSObject, URLSessionDataDelegate {
     struct Failure {
         let code: Int
@@ -136,6 +167,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         .clientCertificateRejected, .secureConnectionFailed,
     ].map(\.rawValue))
 
+    private let setup: Setup
     private let onConnect: (Date) -> Void    // both are called on the main queue
     private let onEnd: (Failure) -> Void
     private let timer: DispatchSourceTimer
@@ -152,7 +184,8 @@ final class Probe: NSObject, URLSessionDataDelegate {
     private var recentSeconds: [Int] = []
     private var failure: Int?
 
-    init(url: URL, onConnect: @escaping (Date) -> Void, onEnd: @escaping (Failure) -> Void) {
+    init(url: URL, setup: Setup, onConnect: @escaping (Date) -> Void, onEnd: @escaping (Failure) -> Void) {
+        self.setup = setup
         self.onConnect = onConnect
         self.onEnd = onEnd
         let queue = DispatchQueue(label: "probe")
@@ -162,6 +195,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.urlCache = nil
+        if setup == .lan { config.connectionProxyDictionary = [:] }
         config.timeoutIntervalForResource = 10 * 365 * 86400    // the default ends streams after 7 days
         let operations = OperationQueue()
         operations.maxConcurrentOperationCount = 1
@@ -204,6 +238,8 @@ final class Probe: NSObject, URLSessionDataDelegate {
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        // Without a new request, the redirect itself is the response, which is a URL issue.
+        guard setup == .publicStream else { return completionHandler(nil) }
         redirects += 1
         if redirects > 5 { fail(URLError.httpTooManyRedirects.rawValue) }
         completionHandler(failure == nil ? request : nil)
@@ -215,7 +251,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
     ) {
         responded = true
         timer.schedule(deadline: .now() + 1, repeating: 1)    // so the first speed sample is a full second
-        if let status = (response as? HTTPURLResponse)?.statusCode, status >= 400 {
+        if let status = (response as? HTTPURLResponse)?.statusCode, status >= 300 {
             fail(status)
         } else if response.mimeType?.lowercased().hasPrefix("text/") == true {
             fail(URLError.cannotDecodeContentData.rawValue)    // a web page, such as a router's login
@@ -239,7 +275,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         timer.cancel()
         let code = failure ?? error.map { ($0 as NSError).code } ?? 0
         // A stream that ends before it connected was never a stream, such as a playlist.
-        let isOutage = code == 0 ? connected : code < 400 && !Self.responseErrors.contains(code)
+        let isOutage = code == 0 ? connected : code < 300 && !Self.responseErrors.contains(code)
         let now = Date()
         let failure = Failure(code: code, isOutage: isOutage, time: isOutage ? lastData ?? now : now)
         DispatchQueue.main.async { self.onEnd(failure) }
@@ -253,27 +289,39 @@ final class Monitor: ObservableObject {
 
         var label: String {
             switch self {
-                case .off: "Not set"
+                case .off: "Off"
                 case .connecting: "Connecting…"
                 case .connected: "Connected"
                 case .urlIssue: "URL issue"
                 case .outage: "Outage"
             }
         }
+
+        var color: Color {
+            switch self {
+                case .off, .connecting: .secondary
+                case .connected: .green
+                case .urlIssue: .orange
+                case .outage: .red
+            }
+        }
     }
 
     struct Stream {
-        var url = ""
+        var url: String
+        var isEnabled: Bool
         var status = Status.off
         var probe: Probe?
         var attempt = 0    // callbacks and retries from earlier attempts are ignored
+        var events: [Event] = []     // newest first, including earlier runs
+        var unsaved: [Event] = []    // oldest first; retried with the next event
+        var saveFailed = false
+
+        var isMonitored: Bool { isEnabled && !url.isEmpty }
     }
 
     @Published private(set) var streams: [Setup: Stream] = [:]
-    @Published private(set) var events: [Event] = []    // newest first, including earlier runs
-    @Published private(set) var saveFailed = false
 
-    private var unsaved: [Event] = []    // oldest first; retried with the next event
     private var sleeps = 0
     private var activity: NSObjectProtocol?
     private var signals: [DispatchSourceSignal] = []
@@ -286,28 +334,27 @@ final class Monitor: ObservableObject {
     }
 
     init() {
-        loadHistory()
         for setup in Setup.allCases {
             let url = setup.savedURL
-            var stream = Stream(url: url, status: url.isEmpty ? .off : .connecting)
+            var stream = Stream(url: url, isEnabled: setup.savedEnabled)
+            if stream.isMonitored { stream.status = .connecting }
+            stream.events = loadHistory(setup)
             // If the last run ended with a problem on the same URL, carry on with it. An outage's length
             // then includes time the app was closed, since when the stream returned is unknown.
-            if !url.isEmpty, let last = events.first(where: { $0.setup == setup }), last.url == url {
+            if stream.isMonitored, let last = stream.events.first(where: { !$0.isAppEvent }), last.url == url {
                 if last.kind == .interrupted { stream.status = .outage(since: last.time) }
                 if last.kind == .badResponse { stream.status = .urlIssue }
             }
             streams[setup] = stream
-        }
-        // The last run crashed, was force quit, or couldn't save its exit.
-        if let last = events.first, last.kind != .exited {
-            record(Event(time: Date(), kind: .exitMissing))
+            // The last run crashed, was force quit, or couldn't save its exit.
+            if let last = stream.events.first, last.kind != .exited { recordAppEvent(.exitMissing, setup) }
         }
         // Keep App Nap from delaying detection while no window is visible.
         activity = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Monitoring streams")
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.record(Event(time: Date(), kind: .exited)) }
+        ) { [weak self] _ in Setup.allCases.forEach { self?.recordAppEvent(.exited, $0) } }
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
@@ -326,12 +373,14 @@ final class Monitor: ObservableObject {
         Setup.allCases.forEach(probe)
     }
 
-    func setURL(_ url: String, for setup: Setup) {
-        guard url != streams[setup]!.url else { return }
+    func configure(_ setup: Setup, url: String, isEnabled: Bool) {
+        guard url != streams[setup]!.url || isEnabled != streams[setup]!.isEnabled else { return }
         setup.savedURL = url
+        setup.savedEnabled = isEnabled
         stop(setup)
         streams[setup]!.url = url
-        streams[setup]!.status = url.isEmpty ? .off : .connecting
+        streams[setup]!.isEnabled = isEnabled
+        streams[setup]!.status = streams[setup]!.isMonitored ? .connecting : .off
         probe(setup)
     }
 
@@ -362,12 +411,12 @@ final class Monitor: ObservableObject {
     private func probe(_ setup: Setup) {
         stop(setup)
         let stream = streams[setup]!
-        guard !stream.url.isEmpty else { return }
-        guard let url = parseStreamURL(stream.url) else {
+        guard stream.isMonitored else { return }
+        guard let url = setup.parse(stream.url) else {
             return didFail(setup, .init(code: URLError.badURL.rawValue, isOutage: false, time: Date()))
         }
         let isCurrent = { self.streams[setup]!.attempt == stream.attempt }
-        streams[setup]!.probe = Probe(url: url, onConnect: {
+        streams[setup]!.probe = Probe(url: url, setup: setup, onConnect: {
             if isCurrent() { self.didConnect(setup, at: $0) }
         }, onEnd: { failure in
             guard isCurrent() else { return }
@@ -382,8 +431,8 @@ final class Monitor: ObservableObject {
         let outage = endedOutage(setup, at: now)
         streams[setup]!.status = .connected
         record(Event(
-            time: now, kind: outage == nil ? .connected : .restored, setup: setup,
-            url: streams[setup]!.url, outage: outage))
+            time: now, kind: outage == nil ? .connected : .restored,
+            url: streams[setup]!.url, outage: outage), setup)
     }
 
     // Only a change of problem is recorded, not each failed retry.
@@ -396,8 +445,8 @@ final class Monitor: ObservableObject {
         let outage = failure.isOutage ? nil : endedOutage(setup, at: failure.time)
         streams[setup]!.status = failure.isOutage ? .outage(since: failure.time) : .urlIssue
         record(Event(
-            time: failure.time, kind: failure.isOutage ? .interrupted : .badResponse, setup: setup,
-            url: streams[setup]!.url, errorCode: failure.code, outage: outage))
+            time: failure.time, kind: failure.isOutage ? .interrupted : .badResponse,
+            url: streams[setup]!.url, errorCode: failure.code, outage: outage), setup)
     }
 
     private func endedOutage(_ setup: Setup, at now: Date) -> Int? {
@@ -405,22 +454,26 @@ final class Monitor: ObservableObject {
         return Int(now.timeIntervalSince(since).rounded())
     }
 
-    private func record(_ event: Event) {
-        events.insert(event, at: 0)
-        if events.count > 5000 { events.removeLast() }
-        unsaved.append(event)
+    private func recordAppEvent(_ kind: Event.Kind, _ setup: Setup) {
+        guard streams[setup]!.isMonitored else { return }
+        record(Event(time: Date(), kind: kind, url: streams[setup]!.url), setup)
+    }
+
+    private func record(_ event: Event, _ setup: Setup) {
+        streams[setup]!.events.insert(event, at: 0)
+        if streams[setup]!.events.count > 5000 { streams[setup]!.events.removeLast() }
+        streams[setup]!.unsaved.append(event)
         do {
-            try saveHistory()
-            saveFailed = false
+            try saveHistory(setup)
+            streams[setup]!.saveFailed = false
         } catch {
-            saveFailed = true
+            streams[setup]!.saveFailed = true
         }
     }
 
-    private func saveHistory() throws {
-        try FileManager.default.createDirectory(
-            at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let descriptor = open(historyURL.path, O_RDWR | O_CREAT | O_APPEND, 0o644)
+    private func saveHistory(_ setup: Setup) throws {
+        try FileManager.default.createDirectory(at: historyFolder, withIntermediateDirectories: true)
+        let descriptor = open(setup.historyURL.path, O_RDWR | O_CREAT | O_APPEND, 0o644)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 
@@ -434,18 +487,60 @@ final class Monitor: ObservableObject {
             try file.seek(toOffset: end - 1)
             if try file.read(upToCount: 1) != newline { try file.write(contentsOf: newline) }
         }
-        while let event = unsaved.first {
+        while let event = streams[setup]!.unsaved.first {
             try file.write(contentsOf: encoder.encode(event) + newline)
-            unsaved.removeFirst()
+            streams[setup]!.unsaved.removeFirst()
         }
     }
 
-    private func loadHistory() {
+    private func loadHistory(_ setup: Setup) -> [Event] {
         // Unreadable lines are skipped but stay in the file, since saving only ever appends.
-        guard let data = try? Data(contentsOf: historyURL) else { return }
+        guard let data = try? Data(contentsOf: setup.historyURL) else { return [] }
         let lines = data.split(separator: UInt8(ascii: "\n"))
-        events = lines.compactMap { try? JSONDecoder().decode(Event.self, from: $0) }
+        return lines.compactMap { try? JSONDecoder().decode(Event.self, from: $0) }
             .suffix(5000).reversed()
+    }
+}
+
+struct StreamView: View {
+    let setup: Setup
+    let stream: Monitor.Stream
+
+    private var status: String {
+        guard case .outage(let since) = stream.status else { return stream.status.label }
+        let time = Date.FormatStyle.dateTime.hour().minute().second()
+        let isToday = Calendar.current.isDateInToday(since)
+        return "Outage since \(since.formatted(isToday ? time : time.month().day()))"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(stream.url.isEmpty ? "No URL set" : stream.url)
+                .foregroundStyle(stream.url.isEmpty ? .secondary : .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(stream.url)
+            HStack(spacing: 6) {
+                Circle().fill(stream.status.color).frame(width: 9, height: 9)
+                Text(status).monospacedDigit()
+            }
+            .accessibilityElement(children: .combine)
+            Table(stream.events) {
+                TableColumn("Time") { event in
+                    Text(event.time, format: .dateTime.month().day().hour().minute().second())
+                        .monospacedDigit()
+                }
+                .width(150)
+                TableColumn("Event") { event in
+                    Text(event.label(for: setup)).foregroundStyle(event.color).help(event.url)
+                }
+            }
+            if stream.saveFailed {
+                Text("Can't save history").foregroundStyle(.red)
+            }
+        }
+        .padding()
     }
 }
 
@@ -454,41 +549,23 @@ struct EventsView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Table(monitor.events) {
-            TableColumn("Time") { event in
-                Text(event.time, format: .dateTime.month().day().hour().minute().second())
-                    .monospacedDigit()
-            }
-            .width(150)
-            TableColumn("Stream") { event in
-                Text(event.setup?.title ?? "")
-            }
-            .width(50)
-            TableColumn("Event") { event in
-                Text(event.label).foregroundStyle(event.color).help(event.url ?? "")
-            }
-        }
-        .overlay {
-            if monitor.events.isEmpty {
-                Text(monitor.streams.values.allSatisfy(\.url.isEmpty) ? "No streams set" : "Connecting…")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if monitor.saveFailed {
-                Text("Can't save history").foregroundStyle(.red).padding(6)
+        TabView {
+            ForEach(Setup.allCases, id: \.self) { setup in
+                StreamView(setup: setup, stream: monitor.streams[setup]!)
+                    .tabItem { Text(setup.title) }
             }
         }
         .toolbar {
             Button("Settings", systemImage: "gearshape") { openWindow(id: "settings") }
         }
-        .frame(minWidth: 460, minHeight: 200)
+        .frame(minWidth: 460, minHeight: 280)
     }
 }
 
 // A class because @State needs a compiler plugin that the Command Line Tools lack.
 final class Drafts: ObservableObject {
     @Published var urls: [Setup: String] = [:]
+    @Published var enabled: [Setup: Bool] = [:]
 }
 
 struct SettingsView: View {
@@ -500,19 +577,24 @@ struct SettingsView: View {
         (drafts.urls[setup] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func isEnabled(_ setup: Setup) -> Bool { drafts.enabled[setup] ?? false }
+
+    // A stream that is off may have no URL.
     private func isValid(_ setup: Setup) -> Bool {
-        draft(setup).isEmpty || parseStreamURL(draft(setup)) != nil
+        setup.parse(draft(setup)) != nil || (!isEnabled(setup) && draft(setup).isEmpty)
     }
 
     var body: some View {
         Form {
             ForEach(Setup.allCases, id: \.self) { setup in
+                Toggle(
+                    "Monitor the \(setup == .lan ? "LAN" : "public") stream",
+                    isOn: Binding(get: { isEnabled(setup) }, set: { drafts.enabled[setup] = $0 }))
                 TextField(
                     "\(setup.title) stream URL",
-                    text: Binding(get: { drafts.urls[setup] ?? "" }, set: { drafts.urls[setup] = $0 }),
-                    prompt: Text("Not monitored"))
+                    text: Binding(get: { drafts.urls[setup] ?? "" }, set: { drafts.urls[setup] = $0 }))
                 if !isValid(setup) {
-                    Text("Enter a full http:// or https:// URL, or leave it empty.")
+                    Text(setup.urlHint)
                         .font(.callout).foregroundStyle(.red)
                 }
             }
@@ -521,7 +603,9 @@ struct SettingsView: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    for setup in Setup.allCases { monitor.setURL(draft(setup), for: setup) }
+                    for setup in Setup.allCases {
+                        monitor.configure(setup, url: draft(setup), isEnabled: isEnabled(setup))
+                    }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -530,7 +614,10 @@ struct SettingsView: View {
         }
         .padding()
         .frame(width: 520)
-        .onAppear { drafts.urls = monitor.streams.mapValues(\.url) }
+        .onAppear {
+            drafts.urls = monitor.streams.mapValues(\.url)
+            drafts.enabled = monitor.streams.mapValues(\.isEnabled)
+        }
     }
 }
 
@@ -592,7 +679,7 @@ struct StreamCheckApp: App {
         Window("StreamCheck", id: "events") {
             EventsView(monitor: monitor)
         }
-        .defaultSize(width: 560, height: 320)
+        .defaultSize(width: 560, height: 420)
         .defaultLaunchBehavior(.presented)
 
         Window("StreamCheck Settings", id: "settings") {

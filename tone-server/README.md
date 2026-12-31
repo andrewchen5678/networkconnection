@@ -46,7 +46,7 @@ To use another port, change it in `tone-server.service`.
 
 ## Use it
 
-In StreamCheck's Settings, set the LAN stream to `http://<address>:8200/`, where the address is the machine's IP address or `<hostname>.local`.
+In StreamCheck's Settings, turn on the LAN stream and set its URL to `http://<address>:8200/`, where the address is the machine's private IPv4 address, such as `192.168.1.20`. StreamCheck doesn't accept hostnames here, so give the machine a fixed address in your router's DHCP settings.
 
 To check it from another machine:
 
