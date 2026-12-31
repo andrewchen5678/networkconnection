@@ -558,6 +558,23 @@ struct StreamView: View {
     }
 }
 
+extension OpenWindowAction {
+    // Opens the window in front of other apps, on the current desktop.
+    func inFront(_ id: String) {
+        self(id: id)
+        DispatchQueue.main.async {    // a new window exists only after this update
+            guard let window = AppDelegate.windows.first(where: { $0.identifier?.rawValue == id })
+            else { return }
+            AppDelegate.updateDock()
+            window.collectionBehavior.insert(.moveToActiveSpace)
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+            // Plain activate() is only a request, and macOS leaves the window behind the active app.
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
 struct EventsView: View {
     @ObservedObject var monitor: Monitor
     @Environment(\.openWindow) private var openWindow
@@ -570,7 +587,7 @@ struct EventsView: View {
             }
         }
         .toolbar {
-            Button("Settings", systemImage: "gearshape") { openWindow(id: "settings") }
+            Button("Settings", systemImage: "gearshape") { openWindow.inFront("settings") }
         }
         .frame(minWidth: 460, minHeight: 280)
     }
@@ -644,14 +661,9 @@ struct TrayMenu: View {
             Text("\(setup.title): \(monitor.streams[setup]!.status.label)")
         }
         Divider()
-        Button("Show Window") { show("events") }
-        Button("Settings…") { show("settings") }
+        Button("Show Window") { openWindow.inFront("events") }
+        Button("Settings…") { openWindow.inFront("settings") }
         Button("Quit") { NSApplication.shared.terminate(nil) }
-    }
-
-    private func show(_ id: String) {
-        openWindow(id: id)
-        NSApplication.shared.activate()
     }
 }
 
@@ -671,13 +683,30 @@ struct TrayIcon: View {
         }
         // The icon is always present, so this works while the window is closed.
         .onReceive(DistributedNotificationCenter.default().publisher(for: SingleInstance.showWindow)) { _ in
-            openWindow(id: "events")
-            NSApplication.shared.activate()
+            openWindow.inFront("events")
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // The app's own windows, not those of the menu bar icon.
+    static var windows: [NSWindow] {
+        NSApplication.shared.windows.filter { ["events", "settings"].contains($0.identifier?.rawValue) }
+    }
+
+    // Shows the app in the Dock and Cmd-Tab while it has a window open.
+    static func updateDock() {
+        let isOpen = windows.contains { $0.isVisible || $0.isMiniaturized }
+        NSApplication.shared.setActivationPolicy(isOpen ? .regular : .accessory)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        DispatchQueue.main.async { Self.updateDock() }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { _ in DispatchQueue.main.async { Self.updateDock() } }    // once it has closed
+    }
+
     // Closing the window keeps monitoring from the tray.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
