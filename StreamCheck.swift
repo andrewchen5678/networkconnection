@@ -492,11 +492,8 @@ final class Monitor: ObservableObject {
 
     // Also restarts monitoring, so the new history begins with the stream's current state.
     func clearHistory(_ setup: Setup) {
-        do {
-            try FileManager.default.removeItem(at: setup.historyURL)
-        } catch CocoaError.fileNoSuchFile {
-            // Nothing was ever saved.
-        } catch {
+        // Unlike FileManager, unlink never deletes a folder. A missing file means nothing was ever saved.
+        guard unlink(setup.historyURL.path) == 0 || errno == ENOENT else {
             streams[setup]!.historyError = "Can't clear history"
             return
         }
