@@ -434,7 +434,8 @@ final class Monitor: ObservableObject {
         }, onEnd: { failure in
             guard isCurrent() else { return }
             self.didFail(setup, failure)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            // A LAN server is the user's own, so it can be retried sooner.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (setup == .lan ? 1 : 5)) {
                 if isCurrent() { self.probe(setup) }
             }
         })
