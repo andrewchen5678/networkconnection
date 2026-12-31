@@ -1,6 +1,6 @@
 # tone-server
 
-Plays an endless 200 Hz tone over HTTP, so StreamCheck has a stream on your LAN to watch. The stream is 48 kHz 16-bit mono WAV, at a constant 96 KB/s per listener, for up to 64 listeners. Further connections get a 503 or are dropped, so StreamCheck may log either a URL issue or an outage.
+Plays an endless 200 Hz tone over HTTP, so StreamCheck has a stream on your LAN to watch. The stream is 48 kHz 16-bit mono WAV, for up to 64 listeners. Each one gets the first 5 seconds at once, so players start quickly, and then a constant 96 KB/s. Further connections get a 503 or are dropped, so StreamCheck may log either a URL issue or an outage.
 
 There is no authentication or encryption. Run it on a LAN only, and don't forward its port to the internet.
 
