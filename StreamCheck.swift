@@ -39,12 +39,19 @@ final class Monitor: ObservableObject {
     @Published var saveFailed = false
 
     private var lost: Date?
+    private var historyProtected = false    // existing file couldn't be loaded; never overwrite it
     private var curl: Process?
     private var stopping = false
     private var activity: NSObjectProtocol?
 
     init() {
         loadHistory()
+        // If the last run ended mid-outage, carry on with that outage. Its length then
+        // includes time the app was closed, since when the stream returned is unknown.
+        if let last = events.first, last.kind == .interrupted {
+            lost = last.time
+            interrupted = true
+        }
         // Keep App Nap from delaying detection while no window is visible.
         activity = ProcessInfo.processInfo.beginActivity(
             options: .userInitiatedAllowingIdleSystemSleep, reason: "Monitoring stream")
@@ -78,7 +85,8 @@ final class Monitor: ObservableObject {
         process.arguments = [
             "-q", "-fsSL", "--proto", "=https", "--max-redirs", "5", "--no-buffer",
             "--limit-rate", "12500000", "--connect-timeout", "12",
-            "--speed-limit", "1000", "--speed-time", "10", streamURL,
+            "--speed-limit", "1000", "--speed-time", "10",
+            "--globoff", "--", streamURL,
         ]
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -120,6 +128,7 @@ final class Monitor: ObservableObject {
     private func record(_ event: Event) {
         events.insert(event, at: 0)
         if events.count > 5000 { events.removeLast() }
+        guard !historyProtected else { return }
         do {
             try FileManager.default.createDirectory(
                 at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -132,15 +141,23 @@ final class Monitor: ObservableObject {
     }
 
     private func loadHistory() {
-        guard let data = try? Data(contentsOf: historyURL) else { return }
         do {
-            events = try JSONDecoder().decode([Event].self, from: data)
-        } catch {
-            // Keep an unreadable file aside instead of overwriting it.
+            events = try JSONDecoder().decode([Event].self, from: Data(contentsOf: historyURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            // First run.
+        } catch is DecodingError {
+            // Keep a damaged file aside instead of overwriting it.
             let name = "history-unreadable-\(Int(Date().timeIntervalSince1970)).json"
-            try? FileManager.default.moveItem(
-                at: historyURL, to: historyURL.deletingLastPathComponent().appending(path: name))
+            do {
+                try FileManager.default.moveItem(
+                    at: historyURL, to: historyURL.deletingLastPathComponent().appending(path: name))
+            } catch {
+                historyProtected = true
+            }
+        } catch {
+            historyProtected = true
         }
+        saveFailed = historyProtected
     }
 }
 
