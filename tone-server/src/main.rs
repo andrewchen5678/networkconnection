@@ -103,7 +103,10 @@ fn route(request: &[u8]) -> Reply {
 fn read_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut request: Vec<u8> = Vec::new();
     let mut buffer = [0; 4096];
+    let deadline = Instant::now() + TIMEOUT; // for the whole request, so slow clients can't hold a place
     while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+        // Fails once no time is left, since a zero timeout is an error.
+        stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
         let count = stream.read(&mut buffer)?;
         if count == 0 || request.len() + count > MAX_REQUEST {
             return Err(io::ErrorKind::InvalidData.into());
@@ -130,7 +133,6 @@ fn send_error(stream: &mut TcpStream, status: &str) -> io::Result<()> {
 
 /// Returns only once the client is gone, or on an error reply.
 fn serve(stream: &mut TcpStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.set_nodelay(true)?;
     let reply = route(&read_request(stream)?);
