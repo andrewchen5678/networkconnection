@@ -1,0 +1,125 @@
+name: Release
+
+# Builds tone-server for Linux and publishes it as a GitHub release.
+# Started by hand: gh workflow run release.yml
+on:
+  workflow_dispatch:
+
+# The tag comes from Cargo.toml inside the run, so serialize all releases: a
+# queued run then sees the tag the previous one created and stops.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Determine version
+        id: version
+        working-directory: tone-server
+        run: |
+          # <path>#<version>, or <path>#<name>@<version>.
+          VERSION=$(cargo pkgid)
+          VERSION="${VERSION##*[#@]}"
+          TAG="tone-server-v${VERSION}"
+          echo "Release tag: ${TAG}"
+
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            echo "::error::Tag ${TAG} already exists. Bump the version in tone-server/Cargo.toml first."
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          [ "$GITHUB_REF_NAME" = "main" ] || IS_PRERELEASE="true"
+          {
+            echo "tag=${TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      matrix:
+        # musl, so the binary is static and runs whatever glibc the machine has.
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+            asset: tone-server-linux-x86_64
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: tone-server-linux-arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: tone-server
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tone-server
+
+      - name: Test
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p target/dist
+          cp target/${{ matrix.target }}/release/tone-server target/dist/${{ matrix.asset }}
+
+      - name: Check that the binary is static and serves the stream
+        run: |
+          if readelf -d target/dist/${{ matrix.asset }} | grep NEEDED; then exit 1; fi
+          target/dist/${{ matrix.asset }} 127.0.0.1:8200 &
+          curl -fsSI --retry 5 --retry-connrefused http://127.0.0.1:8200/ | grep -i '^content-type: audio/wav'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: tone-server/target/dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: tone-server-*
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.prepare.outputs.tag }}
+          files: |
+            artifacts/*
+            tone-server/tone-server.service
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
