@@ -1,11 +1,12 @@
 import SwiftUI
 
 // Menu bar version of ~/streamcheck.sh, using the same curl flags to detect interruptions.
-// Overrides: open StreamCheck.app --args -url https://... -history /path/to/file.json
+// Overrides: open StreamCheck.app --args -url https://... -history /path/to/file.jsonl
 let streamURL = UserDefaults.standard.string(forKey: "url")
     ?? "https://live.amperwave.net/manifest/audacy-knxamaac-imc"
+// One event per line, oldest first.
 let historyURL = UserDefaults.standard.string(forKey: "history").map { URL(fileURLWithPath: $0) }
-    ?? URL.applicationSupportDirectory.appending(path: "StreamCheck/history.json")
+    ?? URL.applicationSupportDirectory.appending(path: "StreamCheck/history.jsonl")
 
 struct Event: Codable, Identifiable {
     enum Kind: String, Codable { case connected, interrupted, restored }
@@ -39,7 +40,7 @@ final class Monitor: ObservableObject {
     @Published var saveFailed = false
 
     private var lost: Date?
-    private var historyProtected = false    // existing file couldn't be loaded; never overwrite it
+    private var unsaved: [Event] = []    // oldest first; retried with the next event
     private var curl: Process?
     private var stopping = false
     private var activity: NSObjectProtocol?
@@ -128,36 +129,42 @@ final class Monitor: ObservableObject {
     private func record(_ event: Event) {
         events.insert(event, at: 0)
         if events.count > 5000 { events.removeLast() }
-        guard !historyProtected else { return }
+        unsaved.append(event)
         do {
-            try FileManager.default.createDirectory(
-                at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            // Atomic, so a crash mid-save can't leave a damaged file.
-            try JSONEncoder().encode(events).write(to: historyURL, options: .atomic)
+            try saveHistory()
             saveFailed = false
         } catch {
             saveFailed = true
         }
     }
 
-    private func loadHistory() {
-        do {
-            events = try JSONDecoder().decode([Event].self, from: Data(contentsOf: historyURL))
-        } catch CocoaError.fileReadNoSuchFile {
-            // First run.
-        } catch is DecodingError {
-            // Keep a damaged file aside instead of overwriting it.
-            let name = "history-unreadable-\(Int(Date().timeIntervalSince1970)).json"
-            do {
-                try FileManager.default.moveItem(
-                    at: historyURL, to: historyURL.deletingLastPathComponent().appending(path: name))
-            } catch {
-                historyProtected = true
-            }
-        } catch {
-            historyProtected = true
+    private func saveHistory() throws {
+        try FileManager.default.createDirectory(
+            at: historyURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let descriptor = open(historyURL.path, O_RDWR | O_CREAT | O_APPEND, 0o644)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+
+        let newline = Data("\n".utf8)
+
+        // A write cut short leaves a partial last line; end it so it can't damage the next one.
+        let end = try file.seekToEnd()
+        if end > 0 {
+            try file.seek(toOffset: end - 1)
+            if try file.read(upToCount: 1) != newline { try file.write(contentsOf: newline) }
         }
-        saveFailed = historyProtected
+        while let event = unsaved.first {
+            try file.write(contentsOf: JSONEncoder().encode(event) + newline)
+            unsaved.removeFirst()
+        }
+    }
+
+    private func loadHistory() {
+        // Unreadable lines are skipped but stay in the file, since saving only ever appends.
+        guard let data = try? Data(contentsOf: historyURL) else { return }
+        let lines = data.split(separator: UInt8(ascii: "\n"))
+        events = lines.compactMap { try? JSONDecoder().decode(Event.self, from: $0) }
+            .suffix(5000).reversed()
     }
 }
 
