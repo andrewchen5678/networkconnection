@@ -127,6 +127,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         responded = true
+        timer.schedule(deadline: .now() + 1, repeating: 1)    // so the first speed sample is a full second
         if let status = (response as? HTTPURLResponse)?.statusCode, status >= 400 { fail(status) }
         completionHandler(failure == nil ? .allow : .cancel)
     }
