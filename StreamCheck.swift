@@ -134,7 +134,8 @@ struct Event: Codable, Identifiable {
             case URLError.badURL.rawValue: "invalid URL"
             case URLError.cannotDecodeContentData.rawValue: "not an audio stream"
             case URLError.httpTooManyRedirects.rawValue: "too many redirects"
-            case URLError.secureConnectionFailed.rawValue: "no secure connection"
+            case URLError.secureConnectionFailed.rawValue:
+                kind == .interrupted ? "connection lost" : "no secure connection"
             case let code? where Probe.certificateErrors.contains(code): "invalid certificate"
             default: kind == .interrupted ? "transfer failed" : "unexpected response"
         }
@@ -277,8 +278,12 @@ final class Probe: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         timer.cancel()
         let code = failure ?? error.map { ($0 as NSError).code } ?? 0
+        // A connection dropped during the TLS handshake has the same code as a server that can't do TLS.
+        let streamError = (error as NSError?)?.userInfo["_kCFStreamErrorCodeKey"] as? Int
+        let dropped = [errSSLClosedNoNotify, errSSLClosedAbort, errSSLClosedGraceful].map(Int.init)
+            .contains(streamError)
         // A stream that ends before it connected was never a stream, such as a playlist.
-        let isOutage = code == 0 ? connected : code < 300 && !Self.responseErrors.contains(code)
+        let isOutage = code == 0 ? connected : code < 300 && (dropped || !Self.responseErrors.contains(code))
         let now = Date()
         let failure = Failure(code: code, isOutage: isOutage, time: isOutage ? lastData ?? now : now)
         DispatchQueue.main.async { self.onEnd(failure) }
