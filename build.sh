@@ -1,0 +1,25 @@
+#!/bin/sh
+# Builds StreamCheck.app next to this script. Needs only the Command Line Tools.
+set -e
+cd "$(dirname "$0")"
+app=StreamCheck.app
+mkdir -p "$app/Contents/MacOS"
+cat > "$app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.streamcheck</string>
+    <key>CFBundleName</key><string>StreamCheck</string>
+    <key>CFBundleExecutable</key><string>StreamCheck</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSUIElement</key><true/>
+</dict>
+</plist>
+EOF
+swiftc -O -parse-as-library -target "$(uname -m)-apple-macos15.0" \
+    StreamCheck.swift -o "$app/Contents/MacOS/StreamCheck"
+codesign --force --sign - "$app"
+echo "Built $PWD/$app"
