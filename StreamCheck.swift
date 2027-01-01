@@ -1,7 +1,10 @@
 import SwiftUI
+import SystemConfiguration
 
 // Menu bar app that keeps a public and a LAN stream open and logs when either has a problem.
-// Overrides: open StreamCheck.app --args -publicURL https://... -lanEnabled NO -history /path/to/folder
+// For testing only, launch arguments stand in for the saved settings:
+//     open StreamCheck.app --args -publicURL https://... -lanEnabled NO -interface en1
+//         -history /path/to/folder
 
 let historyFolder = UserDefaults.standard.string(forKey: "history").map { URL(fileURLWithPath: $0) }
     ?? URL.applicationSupportDirectory.appending(path: "StreamCheck")
@@ -21,6 +24,34 @@ enum SingleInstance {
         DistributedNotificationCenter.default().postNotificationName(
             showWindow, object: nil, userInfo: nil, deliverImmediately: true)
         exit(0)
+    }
+}
+
+// The network interface both streams are checked over, as a BSD name such as en1. Nil leaves the choice to
+// macOS, which prefers Ethernet, so Wi-Fi is only checked while no cable is plugged in.
+var savedInterface: String? {
+    get { UserDefaults.standard.string(forKey: "interface").flatMap { $0.isEmpty ? nil : $0 } }
+    set { UserDefaults.standard.set(newValue, forKey: "interface") }
+}
+
+// The ports in the system's Network settings, in its order: BSD name and title, such as en1 and Wi-Fi (en1).
+func networkPorts() -> [(name: String, title: String)] {
+    guard let preferences = SCPreferencesCreate(nil, "StreamCheck" as CFString, nil),
+          let set = SCNetworkSetCopyCurrent(preferences),
+          let services = SCNetworkSetCopyServices(set) as? [SCNetworkService]
+    else { return [] }
+    let order = SCNetworkSetGetServiceOrder(set) as? [String] ?? []
+    func rank(_ service: SCNetworkService) -> Int {
+        let id = SCNetworkServiceGetServiceID(service) as String?
+        return id.flatMap(order.firstIndex) ?? order.count
+    }
+    return services.filter(SCNetworkServiceGetEnabled).sorted { rank($0) < rank($1) }.compactMap { service in
+        guard let port = SCNetworkServiceGetInterface(service),
+              let name = SCNetworkInterfaceGetBSDName(port) as String?
+        else { return nil }
+        // Some titles already end with the BSD name.
+        let title = SCNetworkServiceGetName(service) as String? ?? name
+        return (name, title.contains(name) ? title : "\(title) (\(name))")
     }
 }
 
@@ -95,6 +126,7 @@ struct Event: Codable, Identifiable {
         case badResponse            // a URL issue: the server answered, but not with a stream
         case stopped                // turned off in Settings, so earlier problems are not carried on
         case urlChanged             // in Settings, while monitored; earlier problems are not carried on
+        case interfaceChanged       // the same, for the network interface
         case exited, exitMissing    // the app, recorded for each monitored stream
         case slept, woke            // the Mac, recorded for each monitored stream
     }
@@ -103,6 +135,7 @@ struct Event: Codable, Identifiable {
     let time: Date
     let kind: Kind
     let url: String
+    var interface: String?  // the network interface in use, or nil if macOS chose it
     var errorCode: Int?     // interrupted and badResponse: URLError code, HTTP status, or 0 if the stream ended
     var outage: Int?        // length in seconds of the outage this event ended
 
@@ -118,6 +151,7 @@ struct Event: Codable, Identifiable {
                 "URL issue: \(reason(for: setup))" + (outage.map { " (outage ended after \($0)s)" } ?? "")
             case .stopped: "Monitoring turned off"
             case .urlChanged: "URL changed"
+            case .interfaceChanged: "Network interface changed to \(interface ?? "automatic")"
             case .exited: "App exited"
             case .exitMissing: "No exit entry found for the last run"
             case .slept: "Mac went to sleep, monitoring paused"
@@ -140,6 +174,7 @@ struct Event: Codable, Identifiable {
             case URLError.badURL.rawValue: "invalid URL"
             case URLError.cannotDecodeContentData.rawValue: "not an audio stream"
             case URLError.httpTooManyRedirects.rawValue: "too many redirects"
+            case Probe.cannotBind: "this macOS can't check a chosen network interface"
             case URLError.secureConnectionFailed.rawValue:
                 kind == .interrupted ? "connection lost" : "no secure connection"
             case let code? where Probe.certificateErrors.contains(code): "invalid certificate"
@@ -152,12 +187,13 @@ struct Event: Codable, Identifiable {
             case .connected, .restored: .green
             case .interrupted: .red
             case .badResponse, .exitMissing: .orange
-            case .stopped, .urlChanged, .exited, .slept, .woke: .secondary
+            case .stopped, .urlChanged, .interfaceChanged, .exited, .slept, .woke: .secondary
         }
     }
 }
 
-// One attempt at a stream. The LAN stream is reached directly: no redirects and no proxy.
+// One attempt at a stream, over one network interface if given. The LAN stream is reached directly: no
+// redirects and no proxy.
 final class Probe: NSObject, URLSessionDataDelegate {
     struct Failure {
         let code: Int
@@ -176,7 +212,16 @@ final class Probe: NSObject, URLSessionDataDelegate {
         .clientCertificateRejected, .secureConnectionFailed,
     ].map(\.rawValue))
 
+    // URLSession has no public way to choose the interface, so this uses NSURLRequest's private one. A
+    // request bound to an interface that is down fails, rather than going over another. One bound to an
+    // interface that is gone, such as an unplugged adapter, would go over any, so none is made.
+    private static let bind = NSSelectorFromString("setBoundInterfaceIdentifier:")
+    static let canBind = NSMutableURLRequest.instancesRespond(to: bind)
+    static let cannotBind = URLError.cannotLoadFromNetwork.rawValue
+    static func isGone(_ interface: String?) -> Bool { interface.map { if_nametoindex($0) == 0 } ?? false }
+
     private let setup: Setup
+    private let interface: String?
     private let onConnect: (Date) -> Void    // both are called on the main queue
     private let onEnd: (Failure) -> Void
     private let timer: DispatchSourceTimer
@@ -193,8 +238,12 @@ final class Probe: NSObject, URLSessionDataDelegate {
     private var recentSeconds: [Int] = []
     private var failure: Int?
 
-    init(url: URL, setup: Setup, onConnect: @escaping (Date) -> Void, onEnd: @escaping (Failure) -> Void) {
+    init(
+        url: URL, setup: Setup, interface: String?,
+        onConnect: @escaping (Date) -> Void, onEnd: @escaping (Failure) -> Void
+    ) {
         self.setup = setup
+        self.interface = interface
         self.onConnect = onConnect
         self.onEnd = onEnd
         let queue = DispatchQueue(label: "probe")
@@ -210,7 +259,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         operations.maxConcurrentOperationCount = 1
         operations.underlyingQueue = queue
         let session = URLSession(configuration: config, delegate: self, delegateQueue: operations)
-        let task = session.dataTask(with: url)
+        let task = session.dataTask(with: bound(URLRequest(url: url)))
         self.task = task
         timer.setEventHandler { [weak self] in self?.tick() }
         timer.schedule(deadline: .now() + 1, repeating: 1)
@@ -220,6 +269,13 @@ final class Probe: NSObject, URLSessionDataDelegate {
     }
 
     func stop() { task?.cancel() }
+
+    private func bound(_ request: URLRequest) -> URLRequest {
+        guard let interface else { return request }
+        let copy = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
+        copy.perform(Self.bind, with: interface)
+        return copy as URLRequest
+    }
 
     private func fail(_ code: Int) {
         guard failure == nil else { return }
@@ -251,7 +307,8 @@ final class Probe: NSObject, URLSessionDataDelegate {
         guard setup == .publicStream else { return completionHandler(nil) }
         redirects += 1
         if redirects > 5 { fail(URLError.httpTooManyRedirects.rawValue) }
-        completionHandler(failure == nil ? request : nil)
+        if Self.isGone(interface) { fail(URLError.notConnectedToInternet.rawValue) }
+        completionHandler(failure == nil ? bound(request) : nil)
     }
 
     func urlSession(
@@ -335,6 +392,10 @@ final class Monitor: ObservableObject {
     }
 
     @Published private(set) var streams: [Setup: Stream] = [:]
+    @Published private(set) var interface = savedInterface
+    var interfaceTitle: String? {
+        interface.map { name in networkPorts().first { $0.name == name }?.title ?? name }
+    }
 
     private var sleeps = 0
     private var isAsleep = false
@@ -354,9 +415,11 @@ final class Monitor: ObservableObject {
             var stream = Stream(url: url, isEnabled: setup.savedEnabled)
             if stream.isMonitored { stream.status = .connecting }
             stream.events = loadHistory(setup)
-            // If the last run ended with a problem on the same URL, carry on with it. An outage's length
-            // then includes time the app was closed, since when the stream returned is unknown.
-            if stream.isMonitored, let last = stream.events.first(where: { !$0.isSystemEvent }), last.url == url {
+            // If the last run ended with a problem on the same URL and interface, carry on with it. An
+            // outage's length then includes time the app was closed, since when the stream returned is
+            // unknown.
+            if stream.isMonitored, let last = stream.events.first(where: { !$0.isSystemEvent }),
+               last.url == url, last.interface == interface {
                 if last.kind == .interrupted { stream.status = .outage(since: last.time) }
                 if last.kind == .badResponse { stream.status = .urlIssue }
             }
@@ -390,21 +453,34 @@ final class Monitor: ObservableObject {
         Setup.allCases.forEach(probe)
     }
 
-    func configure(_ setup: Setup, url: String, isEnabled: Bool) {
-        guard url != streams[setup]!.url || isEnabled != streams[setup]!.isEnabled else { return }
-        setup.savedURL = url
-        setup.savedEnabled = isEnabled
-        stop(setup)
-        let wasMonitored = streams[setup]!.isMonitored
-        if wasMonitored, !isEnabled {
-            record(Event(time: Date(), kind: .stopped, url: streams[setup]!.url), setup)
+    // Applies everything in Settings first, then restarts each stream that it changes, once.
+    func configure(interface: String?, stream: (Setup) -> (url: String, isEnabled: Bool)) {
+        let interfaceChanged = interface != self.interface
+        if interfaceChanged {
+            savedInterface = interface
+            self.interface = interface
         }
-        streams[setup]!.url = url
-        streams[setup]!.isEnabled = isEnabled
-        if wasMonitored, isEnabled {
-            record(Event(time: Date(), kind: .urlChanged, url: url), setup)
+        for setup in Setup.allCases {
+            let (url, isEnabled) = stream(setup)
+            let (oldURL, wasMonitored) = (streams[setup]!.url, streams[setup]!.isMonitored)
+            let streamChanged = url != oldURL || isEnabled != streams[setup]!.isEnabled
+            guard interfaceChanged || streamChanged else { continue }
+            if streamChanged {
+                setup.savedURL = url
+                setup.savedEnabled = isEnabled
+            }
+            stop(setup)
+            streams[setup]!.url = url
+            streams[setup]!.isEnabled = isEnabled
+            if wasMonitored, !isEnabled {
+                record(Event(time: Date(), kind: .stopped, url: oldURL), setup)
+            }
+            if wasMonitored, isEnabled {
+                if url != oldURL { record(Event(time: Date(), kind: .urlChanged, url: url), setup) }
+                if interfaceChanged { record(Event(time: Date(), kind: .interfaceChanged, url: url), setup) }
+            }
+            restart(setup)
         }
-        restart(setup)
     }
 
     // Starts over with a new connection, without carrying on an earlier problem.
@@ -450,16 +526,22 @@ final class Monitor: ObservableObject {
             return didFail(setup, .init(code: URLError.badURL.rawValue, isOutage: false, time: Date()))
         }
         let isCurrent = { self.streams[setup]!.attempt == stream.attempt }
-        streams[setup]!.probe = Probe(url: url, setup: setup, onConnect: {
-            if isCurrent() { self.didConnect(setup, at: $0) }
-        }, onEnd: { failure in
+        let onEnd = { (failure: Probe.Failure) in
             guard isCurrent() else { return }
             self.didFail(setup, failure)
             // A LAN server is the user's own, so it can be retried sooner.
             DispatchQueue.main.asyncAfter(deadline: .now() + (setup == .lan ? 1 : 5)) {
                 if isCurrent() { self.probe(setup) }
             }
-        })
+        }
+        // Without a request over the chosen interface, nothing shows that the stream can be reached.
+        if interface != nil, !Probe.canBind || Probe.isGone(interface) {
+            let code = Probe.canBind ? URLError.notConnectedToInternet.rawValue : Probe.cannotBind
+            return onEnd(.init(code: code, isOutage: true, time: Date()))
+        }
+        streams[setup]!.probe = Probe(url: url, setup: setup, interface: interface, onConnect: {
+            if isCurrent() { self.didConnect(setup, at: $0) }
+        }, onEnd: onEnd)
     }
 
     private func didConnect(_ setup: Setup, at now: Date) {
@@ -495,6 +577,8 @@ final class Monitor: ObservableObject {
     }
 
     private func record(_ event: Event, _ setup: Setup) {
+        var event = event
+        event.interface = interface
         streams[setup]!.events.insert(event, at: 0)
         if streams[setup]!.events.count > 5000 { streams[setup]!.events.removeLast() }
         streams[setup]!.unsaved.append(event)
@@ -558,6 +642,7 @@ final class ClearPrompt: ObservableObject {
 struct StreamView: View {
     let setup: Setup
     let stream: Monitor.Stream
+    let interface: String?    // its title, if one is chosen
     let clearHistory: () -> Void
     @StateObject private var clearPrompt = ClearPrompt()
 
@@ -580,6 +665,9 @@ struct StreamView: View {
                 HStack(spacing: 6) {
                     Circle().fill(stream.status.color).frame(width: 9, height: 9)
                     Text(status).monospacedDigit()
+                    if let interface {
+                        Text("over \(interface)").foregroundStyle(.secondary)
+                    }
                 }
                 .accessibilityElement(children: .combine)
                 Spacer()
@@ -593,7 +681,8 @@ struct StreamView: View {
                 }
                 .width(150)
                 TableColumn("Event") { event in
-                    Text(event.label(for: setup)).foregroundStyle(event.color).help(event.url)
+                    Text(event.label(for: setup)).foregroundStyle(event.color)
+                        .help(event.interface.map { "\(event.url) over \($0)" } ?? event.url)
                 }
             }
             if let error = stream.historyError {
@@ -635,7 +724,7 @@ struct EventsView: View {
         TabView {
             ForEach(Setup.allCases, id: \.self) { setup in
                 StreamView(
-                    setup: setup, stream: monitor.streams[setup]!,
+                    setup: setup, stream: monitor.streams[setup]!, interface: monitor.interfaceTitle,
                     clearHistory: { monitor.clearHistory(setup) })
                     .tabItem { Text(setup.title) }
             }
@@ -651,6 +740,8 @@ struct EventsView: View {
 final class Drafts: ObservableObject {
     @Published var urls: [Setup: String] = [:]
     @Published var enabled: [Setup: Bool] = [:]
+    @Published var interface: String?
+    @Published var ports: [(name: String, title: String)] = []
 }
 
 struct SettingsView: View {
@@ -683,14 +774,20 @@ struct SettingsView: View {
                         .font(.callout).foregroundStyle(.red)
                 }
             }
+            Picker("Network interface", selection: $drafts.interface) {
+                Text("Automatic").tag(String?.none)
+                ForEach(drafts.ports, id: \.name) { port in
+                    Text(port.title).tag(String?.some(port.name))
+                }
+            }
+            Text("Automatic follows macOS, which uses Ethernet while a cable is plugged in.")
+                .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    for setup in Setup.allCases {
-                        monitor.configure(setup, url: draft(setup), isEnabled: isEnabled(setup))
-                    }
+                    monitor.configure(interface: drafts.interface) { (draft($0), isEnabled($0)) }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -702,6 +799,13 @@ struct SettingsView: View {
         .onAppear {
             drafts.urls = monitor.streams.mapValues(\.url)
             drafts.enabled = monitor.streams.mapValues(\.isEnabled)
+            drafts.interface = monitor.interface
+            // A chosen interface that has since been removed, such as a USB adapter, stays selectable.
+            var ports = networkPorts()
+            if let name = monitor.interface, !ports.contains(where: { $0.name == name }) {
+                ports.append((name, name))
+            }
+            drafts.ports = ports
         }
     }
 }
