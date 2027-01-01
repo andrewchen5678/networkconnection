@@ -2,8 +2,9 @@ import SwiftUI
 import SystemConfiguration
 
 // Menu bar app that keeps a public and a LAN stream open and logs when either has a problem.
-// Overrides: open StreamCheck.app --args -publicURL https://... -lanEnabled NO -interface en1
-//     -history /path/to/folder
+// For testing only, launch arguments stand in for the saved settings:
+//     open StreamCheck.app --args -publicURL https://... -lanEnabled NO -interface en1
+//         -history /path/to/folder
 
 let historyFolder = UserDefaults.standard.string(forKey: "history").map { URL(fileURLWithPath: $0) }
     ?? URL.applicationSupportDirectory.appending(path: "StreamCheck")
@@ -213,10 +214,11 @@ final class Probe: NSObject, URLSessionDataDelegate {
 
     // URLSession has no public way to choose the interface, so this uses NSURLRequest's private one. A
     // request bound to an interface that is down fails, rather than going over another. One bound to an
-    // interface that is gone, such as an unplugged adapter, would go over any, so it is failed here.
+    // interface that is gone, such as an unplugged adapter, would go over any, so none is made.
     private static let bind = NSSelectorFromString("setBoundInterfaceIdentifier:")
     static let canBind = NSMutableURLRequest.instancesRespond(to: bind)
     static let cannotBind = URLError.cannotLoadFromNetwork.rawValue
+    static func isGone(_ interface: String?) -> Bool { interface.map { if_nametoindex($0) == 0 } ?? false }
 
     private let setup: Setup
     private let interface: String?
@@ -262,11 +264,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         timer.setEventHandler { [weak self] in self?.tick() }
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.resume()
-        if let interface, if_nametoindex(interface) == 0 {
-            failure = URLError.notConnectedToInternet.rawValue
-        }
         task.resume()
-        if failure != nil { task.cancel() }
         session.finishTasksAndInvalidate()    // releases this object once the task ends
     }
 
@@ -309,6 +307,7 @@ final class Probe: NSObject, URLSessionDataDelegate {
         guard setup == .publicStream else { return completionHandler(nil) }
         redirects += 1
         if redirects > 5 { fail(URLError.httpTooManyRedirects.rawValue) }
+        if Self.isGone(interface) { fail(URLError.notConnectedToInternet.rawValue) }
         completionHandler(failure == nil ? bound(request) : nil)
     }
 
@@ -454,31 +453,31 @@ final class Monitor: ObservableObject {
         Setup.allCases.forEach(probe)
     }
 
-    func configure(_ setup: Setup, url: String, isEnabled: Bool) {
-        guard url != streams[setup]!.url || isEnabled != streams[setup]!.isEnabled else { return }
-        setup.savedURL = url
-        setup.savedEnabled = isEnabled
-        stop(setup)
-        let wasMonitored = streams[setup]!.isMonitored
-        if wasMonitored, !isEnabled {
-            record(Event(time: Date(), kind: .stopped, url: streams[setup]!.url), setup)
+    // Applies everything in Settings first, then restarts each stream that it changes, once.
+    func configure(interface: String?, stream: (Setup) -> (url: String, isEnabled: Bool)) {
+        let interfaceChanged = interface != self.interface
+        if interfaceChanged {
+            savedInterface = interface
+            self.interface = interface
         }
-        streams[setup]!.url = url
-        streams[setup]!.isEnabled = isEnabled
-        if wasMonitored, isEnabled {
-            record(Event(time: Date(), kind: .urlChanged, url: url), setup)
-        }
-        restart(setup)
-    }
-
-    func configure(interface: String?) {
-        guard interface != self.interface else { return }
-        savedInterface = interface
-        self.interface = interface
         for setup in Setup.allCases {
+            let (url, isEnabled) = stream(setup)
+            let (oldURL, wasMonitored) = (streams[setup]!.url, streams[setup]!.isMonitored)
+            let streamChanged = url != oldURL || isEnabled != streams[setup]!.isEnabled
+            guard interfaceChanged || streamChanged else { continue }
+            if streamChanged {
+                setup.savedURL = url
+                setup.savedEnabled = isEnabled
+            }
             stop(setup)
-            if streams[setup]!.isMonitored {
-                record(Event(time: Date(), kind: .interfaceChanged, url: streams[setup]!.url), setup)
+            streams[setup]!.url = url
+            streams[setup]!.isEnabled = isEnabled
+            if wasMonitored, !isEnabled {
+                record(Event(time: Date(), kind: .stopped, url: oldURL), setup)
+            }
+            if wasMonitored, isEnabled {
+                if url != oldURL { record(Event(time: Date(), kind: .urlChanged, url: url), setup) }
+                if interfaceChanged { record(Event(time: Date(), kind: .interfaceChanged, url: url), setup) }
             }
             restart(setup)
         }
@@ -526,20 +525,23 @@ final class Monitor: ObservableObject {
         guard let url = setup.parse(stream.url) else {
             return didFail(setup, .init(code: URLError.badURL.rawValue, isOutage: false, time: Date()))
         }
-        guard interface == nil || Probe.canBind else {
-            return didFail(setup, .init(code: Probe.cannotBind, isOutage: false, time: Date()))
-        }
         let isCurrent = { self.streams[setup]!.attempt == stream.attempt }
-        streams[setup]!.probe = Probe(url: url, setup: setup, interface: interface, onConnect: {
-            if isCurrent() { self.didConnect(setup, at: $0) }
-        }, onEnd: { failure in
+        let onEnd = { (failure: Probe.Failure) in
             guard isCurrent() else { return }
             self.didFail(setup, failure)
             // A LAN server is the user's own, so it can be retried sooner.
             DispatchQueue.main.asyncAfter(deadline: .now() + (setup == .lan ? 1 : 5)) {
                 if isCurrent() { self.probe(setup) }
             }
-        })
+        }
+        // Without a request over the chosen interface, nothing shows that the stream can be reached.
+        if interface != nil, !Probe.canBind || Probe.isGone(interface) {
+            let code = Probe.canBind ? URLError.notConnectedToInternet.rawValue : Probe.cannotBind
+            return onEnd(.init(code: code, isOutage: true, time: Date()))
+        }
+        streams[setup]!.probe = Probe(url: url, setup: setup, interface: interface, onConnect: {
+            if isCurrent() { self.didConnect(setup, at: $0) }
+        }, onEnd: onEnd)
     }
 
     private func didConnect(_ setup: Setup, at now: Date) {
@@ -785,10 +787,7 @@ struct SettingsView: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    monitor.configure(interface: drafts.interface)
-                    for setup in Setup.allCases {
-                        monitor.configure(setup, url: draft(setup), isEnabled: isEnabled(setup))
-                    }
+                    monitor.configure(interface: drafts.interface) { (draft($0), isEnabled($0)) }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
