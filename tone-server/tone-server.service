@@ -3,7 +3,7 @@ Description=200 Hz tone stream for StreamCheck
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/tone-server 0.0.0.0:8200
+ExecStart=/usr/local/bin/tone-server [::]:8200
 Restart=always
 RestartSec=2
 DynamicUser=yes

@@ -99,7 +99,7 @@ enum Setup: String, CaseIterable {
     var urlHint: String {
         switch self {
             case .publicStream: "Enter a full http:// or https:// URL."
-            case .lan: "Enter a private IP, such as http://192.168.1.20:8200/."
+            case .lan: "Enter a private IP, such as http://192.168.1.20:8200/ or http://[fd00::20]:8200/."
         }
     }
 
@@ -111,8 +111,12 @@ enum Setup: String, CaseIterable {
     }
 }
 
-// 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, written in full.
+// 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, written in full, or an IPv6 unique local address (fc00::/7).
 func isPrivateIP(_ host: String) -> Bool {
+    var address6 = in6_addr()
+    if inet_pton(AF_INET6, host, &address6) == 1 {
+        return withUnsafeBytes(of: address6) { $0[0] & 0xFE == 0xFC }
+    }
     var address = in_addr()
     guard inet_pton(AF_INET, host, &address) == 1 else { return false }
     let ip = UInt32(bigEndian: address.s_addr)
