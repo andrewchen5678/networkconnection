@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEFAULT_ADDRESS: &str = "0.0.0.0:8200";
+/// Every address of the machine, IPv4 and IPv6.
+const DEFAULT_ADDRESS: &str = "[::]:8200";
 const TONE_HZ: u32 = 200;
 const SAMPLE_RATE: u32 = 48_000;
 const AMPLITUDE: f64 = 0.25;

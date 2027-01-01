@@ -3,7 +3,7 @@ import SystemConfiguration
 
 // Menu bar app that keeps a public and a LAN stream open and logs when either has a problem.
 // For testing only, launch arguments stand in for the saved settings:
-//     open StreamCheck.app --args -publicURL https://... -lanEnabled NO -interface en1
+//     open StreamCheck.app --args -publicURL https://... -lanEnabled NO -lanInterface en1
 //         -history /path/to/folder
 
 let historyFolder = UserDefaults.standard.string(forKey: "history").map { URL(fileURLWithPath: $0) }
@@ -25,13 +25,6 @@ enum SingleInstance {
             showWindow, object: nil, userInfo: nil, deliverImmediately: true)
         exit(0)
     }
-}
-
-// The network interface both streams are checked over, as a BSD name such as en1. Nil leaves the choice to
-// macOS, which prefers Ethernet, so Wi-Fi is only checked while no cable is plugged in.
-var savedInterface: String? {
-    get { UserDefaults.standard.string(forKey: "interface").flatMap { $0.isEmpty ? nil : $0 } }
-    set { UserDefaults.standard.set(newValue, forKey: "interface") }
 }
 
 // The ports in the system's Network settings, in its order: BSD name and title, such as en1 and Wi-Fi (en1).
@@ -84,6 +77,13 @@ enum Setup: String, CaseIterable {
         nonmutating set { UserDefaults.standard.set(newValue, forKey: rawValue + "Enabled") }
     }
 
+    // The network interface the stream is checked over, as a BSD name such as en1. Nil leaves the choice to
+    // macOS, which prefers Ethernet, so Wi-Fi is only checked while no cable is plugged in.
+    var savedInterface: String? {
+        get { UserDefaults.standard.string(forKey: rawValue + "Interface").flatMap { $0.isEmpty ? nil : $0 } }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: rawValue + "Interface") }
+    }
+
     // Nil if this stream can't use the URL. The LAN stream takes only a private IP over plain HTTP, so it
     // never depends on DNS, certificates or the internet.
     func parse(_ text: String) -> URL? {
@@ -99,7 +99,7 @@ enum Setup: String, CaseIterable {
     var urlHint: String {
         switch self {
             case .publicStream: "Enter a full http:// or https:// URL."
-            case .lan: "Enter a private IP, such as http://192.168.1.20:8200/."
+            case .lan: "Enter a private IP, such as http://192.168.1.20:8200/ or http://[fd00::20]:8200/."
         }
     }
 
@@ -111,8 +111,12 @@ enum Setup: String, CaseIterable {
     }
 }
 
-// 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, written in full.
+// 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, written in full, or an IPv6 unique local address (fc00::/7).
 func isPrivateIP(_ host: String) -> Bool {
+    var address6 = in6_addr()
+    if inet_pton(AF_INET6, host, &address6) == 1 {
+        return withUnsafeBytes(of: address6) { $0[0] & 0xFE == 0xFC }
+    }
     var address = in_addr()
     guard inet_pton(AF_INET, host, &address) == 1 else { return false }
     let ip = UInt32(bigEndian: address.s_addr)
@@ -381,6 +385,7 @@ final class Monitor: ObservableObject {
     struct Stream {
         var url: String
         var isEnabled: Bool
+        var interface: String?
         var status = Status.off
         var probe: Probe?
         var attempt = 0    // callbacks and retries from earlier attempts are ignored
@@ -392,9 +397,9 @@ final class Monitor: ObservableObject {
     }
 
     @Published private(set) var streams: [Setup: Stream] = [:]
-    @Published private(set) var interface = savedInterface
-    var interfaceTitle: String? {
-        interface.map { name in networkPorts().first { $0.name == name }?.title ?? name }
+
+    func interfaceTitle(_ setup: Setup) -> String? {
+        streams[setup]!.interface.map { name in networkPorts().first { $0.name == name }?.title ?? name }
     }
 
     private var sleeps = 0
@@ -412,14 +417,14 @@ final class Monitor: ObservableObject {
     init() {
         for setup in Setup.allCases {
             let url = setup.savedURL
-            var stream = Stream(url: url, isEnabled: setup.savedEnabled)
+            var stream = Stream(url: url, isEnabled: setup.savedEnabled, interface: setup.savedInterface)
             if stream.isMonitored { stream.status = .connecting }
             stream.events = loadHistory(setup)
             // If the last run ended with a problem on the same URL and interface, carry on with it. An
             // outage's length then includes time the app was closed, since when the stream returned is
             // unknown.
             if stream.isMonitored, let last = stream.events.first(where: { !$0.isSystemEvent }),
-               last.url == url, last.interface == interface {
+               last.url == url, last.interface == stream.interface {
                 if last.kind == .interrupted { stream.status = .outage(since: last.time) }
                 if last.kind == .badResponse { stream.status = .urlIssue }
             }
@@ -453,25 +458,24 @@ final class Monitor: ObservableObject {
         Setup.allCases.forEach(probe)
     }
 
-    // Applies everything in Settings first, then restarts each stream that it changes, once.
-    func configure(interface: String?, stream: (Setup) -> (url: String, isEnabled: Bool)) {
-        let interfaceChanged = interface != self.interface
-        if interfaceChanged {
-            savedInterface = interface
-            self.interface = interface
-        }
+    // Restarts each stream that Settings changes, once, with all of its new settings.
+    func configure(_ settings: (Setup) -> (url: String, isEnabled: Bool, interface: String?)) {
         for setup in Setup.allCases {
-            let (url, isEnabled) = stream(setup)
+            let (url, isEnabled, interface) = settings(setup)
             let (oldURL, wasMonitored) = (streams[setup]!.url, streams[setup]!.isMonitored)
+            let interfaceChanged = interface != streams[setup]!.interface
             let streamChanged = url != oldURL || isEnabled != streams[setup]!.isEnabled
             guard interfaceChanged || streamChanged else { continue }
+            // Only what changed is saved, so a launch argument is never saved as a setting.
             if streamChanged {
                 setup.savedURL = url
                 setup.savedEnabled = isEnabled
             }
+            if interfaceChanged { setup.savedInterface = interface }
             stop(setup)
             streams[setup]!.url = url
             streams[setup]!.isEnabled = isEnabled
+            streams[setup]!.interface = interface
             if wasMonitored, !isEnabled {
                 record(Event(time: Date(), kind: .stopped, url: oldURL), setup)
             }
@@ -535,6 +539,7 @@ final class Monitor: ObservableObject {
             }
         }
         // Without a request over the chosen interface, nothing shows that the stream can be reached.
+        let interface = stream.interface
         if interface != nil, !Probe.canBind || Probe.isGone(interface) {
             let code = Probe.canBind ? URLError.notConnectedToInternet.rawValue : Probe.cannotBind
             return onEnd(.init(code: code, isOutage: true, time: Date()))
@@ -578,7 +583,7 @@ final class Monitor: ObservableObject {
 
     private func record(_ event: Event, _ setup: Setup) {
         var event = event
-        event.interface = interface
+        event.interface = streams[setup]!.interface
         streams[setup]!.events.insert(event, at: 0)
         if streams[setup]!.events.count > 5000 { streams[setup]!.events.removeLast() }
         streams[setup]!.unsaved.append(event)
@@ -724,7 +729,7 @@ struct EventsView: View {
         TabView {
             ForEach(Setup.allCases, id: \.self) { setup in
                 StreamView(
-                    setup: setup, stream: monitor.streams[setup]!, interface: monitor.interfaceTitle,
+                    setup: setup, stream: monitor.streams[setup]!, interface: monitor.interfaceTitle(setup),
                     clearHistory: { monitor.clearHistory(setup) })
                     .tabItem { Text(setup.title) }
             }
@@ -740,7 +745,7 @@ struct EventsView: View {
 final class Drafts: ObservableObject {
     @Published var urls: [Setup: String] = [:]
     @Published var enabled: [Setup: Bool] = [:]
-    @Published var interface: String?
+    @Published var interfaces: [Setup: String] = [:]    // streams left to macOS have none
     @Published var ports: [(name: String, title: String)] = []
 }
 
@@ -773,11 +778,15 @@ struct SettingsView: View {
                     Text(setup.urlHint)
                         .font(.callout).foregroundStyle(.red)
                 }
-            }
-            Picker("Network interface", selection: $drafts.interface) {
-                Text("Automatic").tag(String?.none)
-                ForEach(drafts.ports, id: \.name) { port in
-                    Text(port.title).tag(String?.some(port.name))
+                Picker(
+                    "\(setup.title) network interface",
+                    selection: Binding(
+                        get: { drafts.interfaces[setup] }, set: { drafts.interfaces[setup] = $0 })
+                ) {
+                    Text("Automatic").tag(String?.none)
+                    ForEach(drafts.ports, id: \.name) { port in
+                        Text(port.title).tag(String?.some(port.name))
+                    }
                 }
             }
             Text("Automatic follows macOS, which uses Ethernet while a cable is plugged in.")
@@ -787,7 +796,7 @@ struct SettingsView: View {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    monitor.configure(interface: drafts.interface) { (draft($0), isEnabled($0)) }
+                    monitor.configure { (draft($0), isEnabled($0), drafts.interfaces[$0]) }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -799,12 +808,11 @@ struct SettingsView: View {
         .onAppear {
             drafts.urls = monitor.streams.mapValues(\.url)
             drafts.enabled = monitor.streams.mapValues(\.isEnabled)
-            drafts.interface = monitor.interface
+            drafts.interfaces = monitor.streams.compactMapValues(\.interface)
             // A chosen interface that has since been removed, such as a USB adapter, stays selectable.
             var ports = networkPorts()
-            if let name = monitor.interface, !ports.contains(where: { $0.name == name }) {
-                ports.append((name, name))
-            }
+            let missing = Set(drafts.interfaces.values).filter { name in !ports.contains { $0.name == name } }
+            ports += missing.sorted().map { ($0, $0) }
             drafts.ports = ports
         }
     }
